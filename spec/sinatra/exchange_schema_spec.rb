@@ -588,6 +588,196 @@ describe Sinatra::ExchangeSchema do
     end
   end
 
+  describe 'streamed response validation' do
+    include Rack::Test::Methods
+
+    let(:warnings) { [] }
+
+    let(:streaming_app) do
+      captured = warnings
+      Class.new(Sinatra::Base) do
+        register Sinatra::ExchangeSchema
+
+        define_method(:on_exchange_schema_warning) do |type, message, context|
+          captured << { type: type, message: message, context: context }
+        end
+
+        helpers do
+          # hands the whole body over before writing it, the way a streaming route does
+          def stream_checked(body, **options)
+            stream do |out|
+              validate_response_body(body, **options)
+              out << body
+            end
+          end
+        end
+
+        endpoint :get, '/streamed' do
+          response 200 do
+            string :id, required: true
+          end
+        end
+        get '/streamed' do
+          content_type :json
+          stream_checked(params['id'] ? { id: params['id'] }.to_json : { name: 'no id' }.to_json)
+        end
+
+        endpoint :get, '/streamed_warn' do
+          response_validation :warn
+          response 200 do
+            string :id, required: true
+          end
+        end
+        get '/streamed_warn' do
+          content_type :json
+          stream_checked({ name: 'no id' }.to_json)
+        end
+
+        endpoint :get, '/streamed_not_handed_over' do
+          response 200 do
+            string :id, required: true
+          end
+        end
+        get '/streamed_not_handed_over' do
+          content_type :json
+          stream { |out| out << { name: 'no id' }.to_json }
+        end
+
+        endpoint :get, '/streamed_two_forms' do
+          response 200, content: 'text/csv'
+          response 200 do
+            string :error, required: true
+          end
+        end
+        get '/streamed_two_forms' do
+          if params['form'] == 'csv'
+            content_type 'text/csv'
+            # a body that parses as JSON, so only the media type sent keeps it out of validation
+            stream_checked("[1,2]\n")
+          else
+            content_type :json
+            stream_checked({ unexpected: true }.to_json)
+          end
+        end
+
+        endpoint :post, '/streamed_created' do
+          response 201 do
+            string :id, required: true
+          end
+        end
+        post '/streamed_created' do
+          content_type :json
+          status 201
+          stream_checked({ name: 'no id' }.to_json)
+        end
+
+        # both routes change the status inside the stream block, after the response has left as 200
+        endpoint :get, '/streamed_status_moved' do
+          response 200 do
+            string :id, required: true
+          end
+        end
+        get '/streamed_status_moved' do
+          content_type :json
+          stream do |out|
+            status 404
+            json = { name: 'no id' }.to_json
+            validate_response_body(json)
+            out << json
+          end
+        end
+
+        endpoint :get, '/streamed_status_named' do
+          response 200 do
+            string :id, required: true
+          end
+        end
+        get '/streamed_status_named' do
+          content_type :json
+          stream do |out|
+            status 404
+            json = { name: 'no id' }.to_json
+            validate_response_body(json, status: 200)
+            out << json
+          end
+        end
+      end
+    end
+
+    def app
+      streaming_app
+    end
+
+    it 'writes a body that matches its declaration' do
+      get '/streamed', id: '1'
+      expect(last_response.status).to eq(200)
+      expect(last_response.body).to eq('{"id":"1"}')
+      expect(warnings).to be_empty
+    end
+
+    it 'reports a violation under :warn once and writes the body' do
+      get '/streamed_warn'
+      expect(last_response.body).to eq('{"name":"no id"}')
+      expect(warnings).to match([
+        {
+          type: :response_validation,
+          message: 'Response schema validation failed: GET /streamed_warn 200',
+          context: a_hash_including(status: 200, errors: a_collection_including(a_hash_including(type: 'required')))
+        }
+      ])
+    end
+
+    it 'raises under :strict after the status has left, and withholds the body' do
+      status, _headers, body = streaming_app.call(Rack::MockRequest.env_for('/streamed'))
+      written = []
+
+      expect(status).to eq(200)
+      expect { body.each { |chunk| written << chunk } }.
+        to raise_error(Sinatra::ExchangeSchema::ResponseValidator::ResponseSchemaValidationError, %r{GET /streamed 200})
+      expect(written).to be_empty
+      expect(warnings.size).to eq(1)
+    end
+
+    it 'leaves a stream the route does not hand over unvalidated' do
+      get '/streamed_not_handed_over'
+      expect(last_response.body).to eq('{"name":"no id"}')
+      expect(warnings).to be_empty
+    end
+
+    context 'with a status declared in several forms' do
+      it 'leaves the non-JSON form alone' do
+        get '/streamed_two_forms', form: 'csv'
+        expect(last_response.body).to eq("[1,2]\n")
+        expect(warnings).to be_empty
+      end
+
+      it 'raises on a JSON body that misses the form' do
+        expect { get '/streamed_two_forms' }.
+          to raise_error(Sinatra::ExchangeSchema::ResponseValidator::ResponseSchemaValidationError, /error/)
+      end
+    end
+
+    context 'with the status the body is validated against' do
+      it 'takes the one the response left with' do
+        expect { post '/streamed_created' }.to raise_error(
+          Sinatra::ExchangeSchema::ResponseValidator::ResponseSchemaValidationError, %r{POST /streamed_created 201}
+        )
+      end
+
+      it 'follows the response when the route has changed it since' do
+        get '/streamed_status_moved'
+        expect(last_response.status).to eq(200)
+        expect(warnings).to be_empty
+      end
+
+      it 'takes the one the route names' do
+        expect { get '/streamed_status_named' }.to raise_error(
+          Sinatra::ExchangeSchema::ResponseValidator::ResponseSchemaValidationError, %r{GET /streamed_status_named 200}
+        )
+      end
+    end
+  end
+
   describe 'array request body validation' do
     include Rack::Test::Methods
 
