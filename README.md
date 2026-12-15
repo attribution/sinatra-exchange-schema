@@ -428,6 +428,8 @@ modes — see below.
   validated only when the `Content-Type` sent is `application/json`. An empty body passes, and so does a body that
   is not valid JSON, whatever its `Content-Type`
   ([#28](https://github.com/attribution/sinatra-exchange-schema/issues/28)).
+- **Streamed response body** — only when the route hands it over, since the filter runs before the stream is
+  written — see [Streamed Responses](#streamed-responses).
 - **Missing schema** — a routed request with no matching declaration. `OPTIONS` and `HEAD` are exempt.
 
 An array payload against an object-typed schema — a request body that is a JSON array, or a response that returns an
@@ -435,6 +437,46 @@ array where an object was declared — is validated element by element instead o
 for removal ([#17](https://github.com/attribution/sinatra-exchange-schema/issues/17)). A response declares a
 top-level array with `items:`; a request body has no such form yet
 ([#29](https://github.com/attribution/sinatra-exchange-schema/issues/29)).
+
+### Streamed Responses
+
+The response filter runs when the route returns, and a route that answers through Sinatra's `stream` has not written
+its body by then: the filter finds nothing it can read, and the body goes out unchecked. Such a route hands the body
+over itself, to `validate_response_body`, before writing it:
+
+```ruby
+endpoint :get, '/articles/export' do
+  summary 'Every article, streamed'
+  response 200, items: :object do
+    integer :id, required: true
+    string  :name, required: true
+  end
+end
+
+get '/articles/export' do
+  content_type :json
+  stream do |out|
+    json = articles.to_json
+    validate_response_body(json)
+    out << json
+  end
+end
+```
+
+It is the check the filter runs, not a second one: the JSON form of the status, the `Content-Type` rule of a status
+with several forms, the endpoint's `response_validation` mode and the warning handler. Two limits come with streaming:
+
+- **The status and the headers have already been sent.** Under `:warn` a violation is reported and the body is
+  written. Under `:strict` it is reported and raised inside the stream block, before the write: the body is withheld
+  and the response is cut off, but it cannot become another status, and no `error` handler runs, since the route
+  has already returned. The client sees the status it was sent and a response that ends early.
+- **Validation needs one whole JSON value.** The route hands over the complete body in one call; anything else it
+  writes to the stream — bytes that keep the connection open while the body is built — is not looked at. A stream
+  that is never one JSON value — server-sent events, newline-delimited JSON — has nothing to hand over and stays
+  unvalidated.
+
+The body is validated against the status the response went out with, read from `response.status`. A route that
+changes that status once the stream has begun names the one that was sent: `validate_response_body(json, status: 200)`.
 
 ### Undeclared Body Keys
 

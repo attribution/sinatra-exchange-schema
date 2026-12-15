@@ -141,54 +141,15 @@ module Sinatra
         end
       end
 
+      # A stream is not written yet when this runs, so its body does not parse here and is skipped
       app.after do
-        declaration = env['endpoint_schema.declaration']
-        next unless declaration
-        next if declaration.response_schemas.empty?
-
-        schema = declaration.json_schema(response.status)
-        next unless schema
-        # a status with several forms is validated only when the body sent is the JSON one; media
-        # types compare case-insensitively, and another JSON-based type is its own form
-        if declaration.response_forms(response.status).size > 1
-          media_type = response.content_type.to_s.split(';').first.to_s.strip.downcase
-          next unless media_type == EndpointDeclaration::JSON_CONTENT_TYPE
-        end
-
-        begin
-          body_str = response.body.is_a?(Array) ? response.body.join : response.body.to_s
-          next if body_str.empty?
-
-          payload = ::JSON.parse(body_str)
-          # Array-typed schemas validate the whole payload in one pass (JSONSchemer
-          # checks the array type and each element). Object-typed schemas keep the
-          # legacy unwrap — endpoints that declare an object but return an array
-          # still pass validation element-wise.
-          schema_type = Array(schema['type'])
-          payloads = if schema_type.include?('array')
-            [payload]
-          else
-            payload.is_a?(Array) ? payload : [payload]
-          end
-          payloads.each do |item|
-            errors = ::Sinatra::ExchangeSchema::ResponseValidator.call(item, schema)
-            next unless errors
-
-            context = { method: request.request_method, path: request.path_info,
-                        status: response.status, errors: errors }
-            message = "Response schema validation failed: #{context[:method]} #{context[:path]} #{context[:status]}"
-            mode = ExchangeSchema.effective_mode(declaration, :response_validation, settings)
-            ExchangeSchema.dispatch(mode, :response_validation, message, context, self)
-          end
-        rescue ::JSON::ParserError
-          # Non-JSON responses (streaming, plain text) — skip validation
-        end
+        validate_response_body(response.body)
       end
 
       # Warn about routes that have no endpoint schema declared
       app.after do
         next unless env['sinatra.route']
-        next if env['endpoint_schema.declaration']
+        next if current_endpoint_declaration
         next if %w[OPTIONS HEAD].include?(request.request_method)
 
         mode = ExchangeSchema.effective_mode(nil, :missing_schema, settings)
@@ -204,6 +165,51 @@ module Sinatra
         # Use current_endpoint_declaration&.scopes to read declared OAuth scopes.
         def current_endpoint_declaration
           env['endpoint_schema.declaration']
+        end
+
+        # Validates a response body against the JSON form the matched endpoint declares for the
+        # status, and dispatches each violation in the endpoint's mode.
+        #
+        # A route that streams calls it with the whole body before writing it to the stream. The
+        # status and the headers have left by then, so a strict violation raises out of the stream
+        # block: the body is never written and the response is cut off, under the status it went
+        # out with. Pass +status:+ when the response's own status has changed since.
+        def validate_response_body(body, status: response.status)
+          declaration = current_endpoint_declaration
+          schema = declaration&.json_schema(status)
+          return unless schema
+          # a status with several forms is validated only when the body sent is the JSON one; media
+          # types compare case-insensitively, and another JSON-based type is its own form
+          if declaration.response_forms(status).size > 1
+            media_type = response.content_type.to_s.split(';').first.to_s.strip.downcase
+            return unless media_type == EndpointDeclaration::JSON_CONTENT_TYPE
+          end
+
+          body_str = body.is_a?(Array) ? body.join : body.to_s
+          return if body_str.empty?
+
+          payload = ::JSON.parse(body_str)
+          # Array-typed schemas validate the whole payload in one pass (JSONSchemer
+          # checks the array type and each element). Object-typed schemas keep the
+          # legacy unwrap — endpoints that declare an object but return an array
+          # still pass validation element-wise.
+          schema_type = Array(schema['type'])
+          payloads = if schema_type.include?('array')
+            [payload]
+          else
+            payload.is_a?(Array) ? payload : [payload]
+          end
+          payloads.each do |item|
+            errors = ResponseValidator.call(item, schema)
+            next unless errors
+
+            context = { method: request.request_method, path: request.path_info, status: status, errors: errors }
+            message = "Response schema validation failed: #{context[:method]} #{context[:path]} #{context[:status]}"
+            mode = ExchangeSchema.effective_mode(declaration, :response_validation, settings)
+            ExchangeSchema.dispatch(mode, :response_validation, message, context, self)
+          end
+        rescue ::JSON::ParserError
+          # A body that is not JSON (plain text, a stream not yet written) is skipped
         end
       end
     end
