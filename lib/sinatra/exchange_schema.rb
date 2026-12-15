@@ -149,7 +149,7 @@ module Sinatra
       # Warn about routes that have no endpoint schema declared
       app.after do
         next unless env['sinatra.route']
-        next if env['endpoint_schema.declaration']
+        next if current_endpoint_declaration
         next if %w[OPTIONS HEAD].include?(request.request_method)
 
         mode = ExchangeSchema.effective_mode(nil, :missing_schema, settings)
